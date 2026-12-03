@@ -76,8 +76,12 @@ impl Cache {
     }
 
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
-        let hex = key.to_hex();
-        self.root.join(&hex[..2]).join(&hex[2..])
+        let hex = key.0.to_hex();
+        let mut path = PathBuf::with_capacity(self.root.as_os_str().len() + hex.len() + 2);
+        path.as_mut_os_string().push(self.root.as_os_str());
+        path.push(&hex[..2]);
+        path.push(&hex[2..]);
+        path
     }
 
     /// Returns the cached output for `input`, converting it first if needed.
@@ -277,6 +281,32 @@ mod tests {
         fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
             self.runs.fetch_add(1, Ordering::Relaxed);
             Ok(input.to_ascii_uppercase())
+        }
+    }
+
+    #[test]
+    fn cache_path_preserves_the_existing_hash_layout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cache = Cache::open(tmp.path()).unwrap();
+        let conv = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+        let key = CacheKey::new(&conv, b"abc");
+        let hex = key.to_hex();
+        for root in [
+            "",
+            "cache",
+            "cache/../cache/",
+            "cache/日本語",
+            r"C:",
+            r"C:\cache\",
+            r"\\server\share\cache",
+            r"\\?\C:\cache\.",
+        ] {
+            cache.root = PathBuf::from(root);
+            let previous = cache.root.join(&hex[..2]).join(&hex[2..]);
+            assert_eq!(cache.path_for(&key).as_os_str(), previous.as_os_str());
         }
     }
 
