@@ -13,11 +13,17 @@ pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
     pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        Self::from_parts(converter, &[input])
+    }
+
+    fn from_parts(converter: &dyn Converter, input: &[&[u8]]) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(converter.id().as_bytes());
         h.update(&[0]);
         h.update(&converter.version().to_le_bytes());
-        h.update(input);
+        for part in input {
+            h.update(part);
+        }
         CacheKey(h.finalize())
     }
 
@@ -48,15 +54,27 @@ impl Cache {
 
     /// Returns the cached output for `input`, converting it first if needed.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
-        let key = CacheKey::new(converter, input);
+        self.get_or_convert_parts(converter, &[input])
+    }
+
+    /// Looks up the concatenated input, joining its parts only on a cache miss.
+    /// Part boundaries do not affect the cache key or the bytes the converter receives.
+    pub fn get_or_convert_parts(
+        &self,
+        converter: &dyn Converter,
+        input: &[&[u8]],
+    ) -> Result<PathBuf> {
+        let key = CacheKey::from_parts(converter, input);
         let path = self.path_for(&key);
         if path.is_file() {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
             return Ok(path);
         }
-        let output = converter
-            .convert(input)
-            .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
+        let output = match input {
+            [bytes] => converter.convert(bytes),
+            _ => converter.convert(&input.concat()),
+        }
+        .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
         // Write-then-rename so readers never see partial output.
@@ -140,6 +158,29 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(std::fs::read(&a).unwrap(), b"ABC");
         assert_eq!(conv.runs.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn input_parts_share_cache_entries_with_contiguous_inputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path()).unwrap();
+        let conv = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+
+        let contiguous = cache.get_or_convert(&conv, b"abc").unwrap();
+        let parts = cache
+            .get_or_convert_parts(&conv, &[b"a", b"", b"bc"])
+            .unwrap();
+        assert_eq!(parts, contiguous);
+        assert_eq!(conv.runs.load(Ordering::Relaxed), 1);
+
+        let parts = cache.get_or_convert_parts(&conv, &[b"de", b"f"]).unwrap();
+        let contiguous = cache.get_or_convert(&conv, b"def").unwrap();
+        assert_eq!(parts, contiguous);
+        assert_eq!(std::fs::read(parts).unwrap(), b"DEF");
+        assert_eq!(conv.runs.load(Ordering::Relaxed), 2);
     }
 
     #[test]
