@@ -148,14 +148,14 @@ pub struct Desc {
 /// Elements along one side of mip `mip`, as data and copies see it: texels
 /// halve rounding down (to at least 1), then round up to whole elements.
 fn dim(texels: u32, mip: u32, block: u32) -> u32 {
-    (texels >> mip).max(1).div_ceil(block)
+    ((texels >> mip).max(1) + (block - 1)) >> block.trailing_zeros()
 }
 
 /// Elements along one side of mip `mip` for placement (padding, tail,
 /// offsets): addrlib halves mip 0's elements rounding up, which can be one
 /// more than [`dim`] for odd sizes.
 fn padded_dim(texels: u32, mip: u32, block: u32) -> u32 {
-    texels.max(1).div_ceil(block).div_ceil(1 << mip)
+    1 + ((texels - 1) >> (mip + block.trailing_zeros()))
 }
 
 /// Where one mip lives inside a slice.
