@@ -3,7 +3,7 @@
 //! can be done anywhere, the handler of write faults included.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// What an event is.
@@ -64,7 +64,9 @@ const STACKS: usize = 1 << 16;
 /// Return addresses of a stack.
 pub(super) const DEPTH: usize = 14;
 
-static ON: AtomicBool = AtomicBool::new(false);
+/// The current capture's identifier, or zero while recording is off.
+static CAPTURE: AtomicU64 = AtomicU64::new(0);
+static NEXT_CAPTURE: AtomicU64 = AtomicU64::new(1);
 static SLOTS: AtomicPtr<Slot> = AtomicPtr::new(std::ptr::null_mut());
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 static STACK: AtomicPtr<[usize; DEPTH]> = AtomicPtr::new(std::ptr::null_mut());
@@ -96,7 +98,12 @@ pub(super) fn micros(ticks: u64) -> u64 {
 /// Whether events are recorded now.
 #[inline(always)]
 pub(crate) fn on() -> bool {
-    ON.load(Ordering::Relaxed)
+    capture_id() != 0
+}
+
+#[inline(always)]
+fn capture_id() -> u64 {
+    CAPTURE.load(Ordering::Relaxed)
 }
 
 pub(super) fn thread() -> u32 {
@@ -226,26 +233,27 @@ const RUN_GAP: u64 = 10;
 
 /// A list call of the title's that took `took` has returned.
 pub(crate) fn called(took: std::time::Duration) {
-    if !on() {
+    let capture = capture_id();
+    if capture == 0 {
         return;
     }
     let inside = (took.as_nanos() as u64).saturating_mul(frequency()) / 1_000_000_000;
     let t1 = ticks();
     let t0 = t1 - inside;
     thread_local! {
-        /// The run under way: from, to, calls, ticks inside them.
-        static RUN: Cell<(u64, u64, u64, u64)> = const { Cell::new((0, 0, 0, 0)) };
+        /// The run under way: capture, from, to, calls, ticks inside them.
+        static RUN: Cell<(u64, u64, u64, u64, u64)> = const { Cell::new((0, 0, 0, 0, 0)) };
     }
     RUN.with(|run| {
-        let (from, to, calls, sum) = run.get();
-        if calls > 0 && micros(t0.saturating_sub(to)) < RUN_GAP {
-            run.set((from, t1, calls + 1, sum + inside));
-            return;
-        }
-        if calls > 0 {
+        let (previous, from, to, calls, sum) = run.get();
+        if previous == capture {
+            if micros(t0.saturating_sub(to)) < RUN_GAP {
+                run.set((capture, from, t1, calls + 1, sum + inside));
+                return;
+            }
             put(Kind::Calls, "list calls", (from, to), calls, sum, 0);
         }
-        run.set((t0, t1, 1, inside));
+        run.set((capture, t0, t1, 1, inside));
     });
     if micros(inside) >= DEEP {
         put(Kind::Span, "a long list call", (t0, t1), 0, 0, stack());
@@ -323,24 +331,27 @@ pub(crate) fn told(name: &'static str, at: usize, value: u64) {
 /// The title asked the fence at `at` for its value, which is `value`.
 #[inline(always)]
 pub(crate) fn polled(at: usize, value: u64) {
-    if !on() {
+    let capture = capture_id();
+    if capture == 0 {
         return;
     }
     thread_local! {
-        /// The same answer, again and again: fence, value, from, to.
-        static SAME: Cell<(usize, u64, u64, u64)> = const { Cell::new((0, 0, 0, 0)) };
+        /// The same answer, again and again: capture, fence, value, from, to.
+        static SAME: Cell<(u64, usize, u64, u64, u64)> = const { Cell::new((0, 0, 0, 0, 0)) };
     }
     let t = ticks();
     SAME.with(|same| {
-        let (fence, was, from, to) = same.get();
-        if (fence, was) == (at, value) && micros(t.saturating_sub(to)) < 1000 {
-            same.set((at, value, from, t));
-            return;
+        let (previous, fence, was, from, to) = same.get();
+        if previous == capture {
+            if (fence, was) == (at, value) && micros(t.saturating_sub(to)) < 1000 {
+                same.set((capture, at, value, from, t));
+                return;
+            }
+            if fence != 0 && micros(to.saturating_sub(from)) >= 100 {
+                put(Kind::Poll, "asks a fence", (from, to), fence as u64, was, 0);
+            }
         }
-        if fence != 0 && micros(to.saturating_sub(from)) >= 100 {
-            put(Kind::Poll, "asks a fence", (from, to), fence as u64, was, 0);
-        }
-        same.set((at, value, t, t));
+        same.set((capture, at, value, t, t));
     });
 }
 
@@ -606,7 +617,7 @@ pub(super) fn make_room() {
 
 /// Recording starts.
 pub(super) fn begin() {
-    ON.store(true, Ordering::SeqCst);
+    CAPTURE.store(NEXT_CAPTURE.fetch_add(1, Ordering::Relaxed), Ordering::SeqCst);
 }
 
 /// What was recorded, in no order.
@@ -619,7 +630,7 @@ pub(super) struct Data {
 
 /// Recording ends.
 pub(super) fn end() -> Data {
-    ON.store(false, Ordering::SeqCst);
+    CAPTURE.store(0, Ordering::SeqCst);
     // Those about to write do.
     std::thread::sleep(std::time::Duration::from_millis(20));
     let taken = NEXT.load(Ordering::SeqCst);
