@@ -1465,12 +1465,14 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
         Some(((shadow, address, address + len), written))
     };
-    // Some slots at a time, on several threads.
+    // Some slots at a time, on several threads. Keep results in slot order
+    // within each part so the indices can be read from the input again.
     const AT_A_TIME: usize = 256;
-    let parts: Vec<&[u32]> = slots.chunks(AT_A_TIME).collect();
-    let found: Vec<std::sync::OnceLock<Vec<_>>> = parts.iter().map(|_| Default::default()).collect();
+    let parts = slots.chunks(AT_A_TIME);
+    let found: Vec<std::sync::OnceLock<Vec<_>>> = (0..parts.len()).map(|_| Default::default()).collect();
     crate::land::each_view(false, parts.len(), &|n| {
-        let looked: Vec<_> = parts[n].iter().map(|&index| (index, look(index))).collect();
+        let part = parts.clone().nth(n).unwrap();
+        let looked: Vec<_> = part.iter().map(|&index| look(index)).collect();
         let _ = found[n].set(looked);
     });
     if alive
@@ -1480,14 +1482,17 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         tracing::error!(why, "the host device went while buffer views of the heap were made");
         crate::host::log_removal_context();
     }
-    for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
-        let range = shows.map(|(range, written)| {
-            if written {
-                unordered.push(range.clone());
-            }
-            range
-        });
-        ranges.set(index, range);
+    for (part, looked) in parts.zip(found) {
+        let Some(looked) = looked.into_inner() else { continue };
+        for (&index, shows) in part.iter().zip(looked) {
+            let range = shows.map(|(range, written)| {
+                if written {
+                    unordered.push(range.clone());
+                }
+                range
+            });
+            ranges.set(index, range);
+        }
     }
     if crate::picked::on() {
         crate::picked::shown(unordered, all);
