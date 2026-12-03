@@ -833,7 +833,7 @@ pub(crate) fn log_removal_context() {
 
 /// Time spent in submissions since the last frame-rate line, in
 /// microseconds: preparing them on the CPU (title memory copies, texture
-/// detiling), then waiting for the GPU.
+/// detiling), then submitting or settling them on the host clock.
 static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
@@ -10942,7 +10942,7 @@ struct Meter {
 #[derive(Default)]
 struct LongFrames {
     /// The counters as the last present found them: the submitting thread's preparing and
-    /// waiting for the card (us), copies (us, bytes), textures (us, bytes), copying back
+    /// submitting/settling (us), copies (us, bytes), textures (us, bytes), copying back
     /// (us, bytes), draws.
     seen: [u64; 9],
     usual: f32,
@@ -10987,7 +10987,7 @@ impl LongFrames {
         if std::mem::take(&mut self.after) {
             tracing::info!(
                 target: "victory_gpu::long_frame",
-                "the frame after a long one: {interval:.1} ms ({:.1} preparing, {:.1} waiting for the card, {} draws, \
+                "the frame after a long one: {interval:.1} ms ({:.1} preparing, {:.1} ms submitting/settling wall time, {} draws, \
                  {} submissions of {} lists)",
                 d[0] as f64 / 1000.0,
                 d[1] as f64 / 1000.0,
@@ -11014,7 +11014,7 @@ impl LongFrames {
         let ours = ms(d[0]) + ms(d[1]) + ms(d[6]);
         tracing::info!(
             target: "victory_gpu::long_frame",
-            "a long frame: {interval:.1} ms where {:.1} is usual: {:.1} preparing (copies {:.1} ms {:.1} MB, textures {:.1} ms              {:.1} MB), {:.1} waiting for the card, {:.1} copying back {:.1} MB, {:.1} outside the submitting thread's count;              {} draws; {} submissions of {} lists where {:.1} of {:.1} are usual; the two frames before it took {:.1} and {:.1} ms",
+            "a long frame: {interval:.1} ms where {:.1} is usual: {:.1} preparing (copies {:.1} ms {:.1} MB, textures {:.1} ms              {:.1} MB), {:.1} ms submitting/settling wall time, {:.1} copying back {:.1} MB, {:.1} outside the submitting thread's count;              {} draws; {} submissions of {} lists where {:.1} of {:.1} are usual; the two frames before it took {:.1} and {:.1} ms",
             self.usual,
             ms(d[0]),
             ms(d[2]),
@@ -11101,8 +11101,8 @@ impl Meter {
         METER_FPS_TENTHS.store((fps * 10.0).round() as u32, Ordering::Relaxed);
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
-        // Of a frame, ms preparing submissions and ms waiting for the GPU.
-        let [cpu, gpu] = [0, 1].map(|i| {
+        // Of a frame, ms preparing submissions and ms submitting or settling them.
+        let [cpu, submit_settle] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
         });
         let [copy_ms, copy_mb, texture_ms, texture_mb] = [0, 1, 2, 3].map(|i| {
@@ -11514,8 +11514,8 @@ impl Meter {
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
-                 {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
-                 GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
+                 {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {submit_settle:.1} ms submitting/settling \
+                 wall time; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
                  dropped {dropped:.0} without a host pipeline ({making} being made) and \
                  {indirect:.0} indirect ({left_out:.0} of all these left out on purpose: \
                  ray-tracing passes without the structure builder); heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
