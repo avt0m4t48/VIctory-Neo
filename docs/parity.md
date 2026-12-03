@@ -48,6 +48,20 @@ Scripts, all outside the repository in `victory-tools`:
   named; it refuses any other cache.
 - `benchsum.py <run> [--md] [--tsv] [--selftest]`: the summary.
 
+### Summarize a saved Neo file log
+
+Run `python3 scripts/summarize-frame-log.py run.log` with Python 3.8+ and the intact file log from one run. On Windows you can use
+`py -3` in place of `python3`. Use a fresh log path for each run, since the logger appends.
+The JSON reports the observed world start, sample window and render-path FPS. It uses the standing window and draw
+filter below. Exit 0 means the log supplies a usable window, exit 1 reports missing evidence and withholds FPS,
+and exit 2 reports a read, encoding or usage error.
+
+The first qualifying world reading must follow at least one pre-world meter reading. A complete meter record must
+reach the window's end. These checks can reject a log with missing startup or shutdown lines. The percentile
+summarizes meter readings. For comparisons, record the build, command and scene with each result. Old builds may
+count refused presents, and the file meter does not measure displayed or generated frames. The script checks log
+coverage only. The run controls below still apply for a parity comparison.
+
 Scenes and each build's options (all three on the same save, the same Enter presses):
 
 | Scene | Neo | SandBar | Mandy |
